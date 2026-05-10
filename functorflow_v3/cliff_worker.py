@@ -93,6 +93,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--product-discovery-only", action="store_true")
     parser.add_argument("--company-similarity-year-start", type=int, default=None)
     parser.add_argument("--company-similarity-year-end", type=int, default=None)
+    parser.add_argument(
+        "--company-similarity-layer",
+        choices=("temporal_diffusion", "prometheus_topos", "both"),
+        default="temporal_diffusion",
+    )
     parser.add_argument("--sec-target-filings", type=int, default=None)
     parser.add_argument("--sec-retrieval-user-agent", default="")
     parser.add_argument("--sec-form", action="append", default=[])

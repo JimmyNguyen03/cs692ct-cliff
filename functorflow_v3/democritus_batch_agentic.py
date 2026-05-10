@@ -30,6 +30,29 @@ from .llm_usage import summarize_llm_usage
 from .repo_layout import resolve_democritus_seed_pdf_root
 
 _GUI_REFRESH_SECONDS = 15
+_WIN_LONG_PATH_THRESHOLD = 240
+
+
+def _win_maybe_extend_path(path: Path) -> Path:
+    """Prefix ``\\\\?\\`` on Windows when the resolved path may exceed the legacy MAX_PATH limit."""
+    if os.name != "nt":
+        return path
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return path
+    text = str(resolved)
+    if text.startswith("\\\\?\\"):
+        return resolved
+    if len(text) < _WIN_LONG_PATH_THRESHOLD:
+        return resolved
+    return Path("\\\\?\\" + text)
+
+
+def _mkdir_and_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    target = _win_maybe_extend_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding=encoding)
 
 
 def _default_pdf_dir() -> Path:
@@ -602,7 +625,12 @@ class DemocritusBatchAgenticRunner:
 
     def _make_document(self, pdf_path: Path, *, index: int) -> DemocritusBatchDocument:
         resolved_pdf_path = pdf_path.resolve()
-        run_name = f"{index:04d}_{_slugify(resolved_pdf_path.stem)}_{_sha256_prefix(resolved_pdf_path)}"
+        # Windows legacy MAX_PATH (~260): long PDF stems + session folder + democritus_runs
+        # + .intra_document_shards/... exceed the limit (WinError 206). Keep run dir short on nt.
+        if os.name == "nt":
+            run_name = f"{index:04d}_{_sha256_prefix(resolved_pdf_path)}"
+        else:
+            run_name = f"{index:04d}_{_slugify(resolved_pdf_path.stem)}_{_sha256_prefix(resolved_pdf_path)}"
         run_outdir = self.config.outdir / run_name
         runner = self._build_document_runner(
             pdf_path=resolved_pdf_path,
@@ -1555,9 +1583,28 @@ class DemocritusBatchAgenticRunner:
             )
             + "</tbody></table>"
         )
-        decision_table = render_kv_table(
+        decision_rows: list[tuple[str, object]] = [
+            ("Recommended Action", decision_state.get("recommended_action_label", "continue")),
+        ]
+        if decision_state.get("token_budget_adjusted_action"):
+            decision_rows.append(
+                ("Baseline Action (no budget nudge)", decision_state.get("baseline_recommended_action_label", ""))
+            )
+            decision_rows.append(("Budget nudge note", decision_state.get("token_budget_adjustment_note", "")))
+        if decision_state.get("token_budget_tokens"):
+            decision_rows.extend(
+                [
+                    ("Token Budget (cap)", decision_state.get("token_budget_tokens")),
+                    ("Token Budget Spent", decision_state.get("token_budget_spent")),
+                    ("Token Budget Remaining", decision_state.get("token_budget_remaining")),
+                    (
+                        "Fraction Budget Remaining",
+                        decision_state.get("token_budget_fraction_remaining"),
+                    ),
+                ]
+            )
+        decision_rows.extend(
             [
-                ("Recommended Action", decision_state.get("recommended_action_label", "continue")),
                 ("Information State", decision_state.get("information_state", 0.0)),
                 (
                     "Marginal Efficiency",
@@ -1572,6 +1619,7 @@ class DemocritusBatchAgenticRunner:
                 ("Question Token Share", decision_state.get("question_token_share", 0.0)),
             ]
         )
+        decision_table = render_kv_table(decision_rows)
 
         return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1845,10 +1893,8 @@ class DemocritusBatchAgenticRunner:
         counterfactual_viewer_path = counterfactual_markdown_path.with_suffix(".html")
         manifold_viewer_path = manifold_path.with_name("relational_manifold_viewer.html")
         lcm_viewer_path = summary_path.parent / f"{document.run_name}_lcm_gallery.html"
-        summary_viewer_path.parent.mkdir(parents=True, exist_ok=True)
-        counterfactual_viewer_path.parent.mkdir(parents=True, exist_ok=True)
-        manifold_viewer_path.parent.mkdir(parents=True, exist_ok=True)
-        summary_viewer_path.write_text(
+        _mkdir_and_write_text(
+            summary_viewer_path,
             self._render_report_viewer_html(
                 title=_pretty_document_title(document.pdf_path.stem),
                 artifact_label="Executive Summary",
@@ -1856,27 +1902,27 @@ class DemocritusBatchAgenticRunner:
                 tiers_only=True,
                 strip_leading_title=True,
             ),
-            encoding="utf-8",
         )
-        credibility_viewer_path.write_text(
+        _mkdir_and_write_text(
+            credibility_viewer_path,
             self._render_report_viewer_html(
                 title=_pretty_document_title(document.pdf_path.stem),
                 artifact_label="Credibility Report",
                 markdown_path=credibility_path,
                 strip_leading_title=True,
             ),
-            encoding="utf-8",
         )
-        counterfactual_viewer_path.write_text(
+        _mkdir_and_write_text(
+            counterfactual_viewer_path,
             self._render_report_viewer_html(
                 title=_pretty_document_title(document.pdf_path.stem),
                 artifact_label="Counterfactual Assertions",
                 markdown_path=counterfactual_markdown_path,
                 strip_leading_title=True,
             ),
-            encoding="utf-8",
         )
-        manifold_viewer_path.write_text(
+        _mkdir_and_write_text(
+            manifold_viewer_path,
             self._render_manifold_viewer_html(
                 title=document.pdf_path.stem.replace("_", " "),
                 manifold_path=manifold_path,
@@ -1885,15 +1931,14 @@ class DemocritusBatchAgenticRunner:
                 top_lcms=top_lcms,
                 hover_clusters=manifold_hover_clusters,
             ),
-            encoding="utf-8",
         )
-        lcm_viewer_path.write_text(
+        _mkdir_and_write_text(
+            lcm_viewer_path,
             self._render_lcm_viewer_html(
                 title=document.pdf_path.stem.replace("_", " "),
                 viewer_path=lcm_viewer_path,
                 top_lcms=top_lcms,
             ),
-            encoding="utf-8",
         )
         return summary_viewer_path, credibility_viewer_path, manifold_viewer_path, lcm_viewer_path, counterfactual_viewer_path
 

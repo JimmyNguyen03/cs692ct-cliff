@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import tempfile
@@ -338,6 +339,10 @@ class DemocritusAgenticTests(unittest.TestCase):
             self.assertIn("summary_guided topic discovery attempt 3/3 failed", log_text)
             self.assertIn("Falling back to heuristic topic discovery after summary_guided failure", log_text)
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("FunctorFlow") is not None,
+        "Requires FunctorFlow on PYTHONPATH (install/configure Democritus FunctorFlow package).",
+    )
     def test_summary_guided_topic_discovery_uses_document_guide_to_break_ties(self) -> None:
         fake_numpy = ModuleType("numpy")
         fake_numpy.ndarray = object

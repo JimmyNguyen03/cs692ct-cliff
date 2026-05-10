@@ -2950,6 +2950,45 @@ class DashboardQueryLauncher:
                     run_state["world_state_transition_action"] = str(actions[0].get("label") or "")
                     run_state["world_state_transition_rationale"] = str(actions[0].get("rationale") or "")
             run_state["world_state_can_deepen"] = bool(self._product_feedback_deepen_policy(run_state).get("allow"))
+        return self._recover_missing_artifact_path(run_state)
+
+    def _recover_missing_artifact_path(self, run_state: dict[str, object]) -> dict[str, object]:
+        """
+        Session runs (unlike archived entries) may keep a stale or non-resolved artifact_path while
+        the real HTML exists under the run outdir (e.g. corpus_synthesis). Align path with disk
+        so /run-artifact and the session card stay consistent.
+        """
+        outdir_v = str(run_state.get("outdir") or "").strip()
+        route = str(run_state.get("route_name") or "").strip()
+        run_dir: Path | None = None
+        if outdir_v:
+            try:
+                run_dir = Path(outdir_v).expanduser().resolve()
+            except (OSError, ValueError, RuntimeError):
+                run_dir = Path(outdir_v).expanduser()
+
+        def _preferred() -> Path | None:
+            if run_dir is None or not run_dir.exists():
+                return None
+            return self._preferred_archived_artifact_path(run_dir, route)
+
+        ap_raw = str(run_state.get("artifact_path") or "").strip()
+        if ap_raw:
+            try:
+                candidate = Path(ap_raw).expanduser().resolve()
+            except (OSError, ValueError, RuntimeError):
+                candidate = Path(ap_raw).expanduser()
+            if candidate.exists():
+                run_state["artifact_path"] = str(candidate)
+                return run_state
+            preferred = _preferred()
+            if preferred is not None and preferred.exists():
+                run_state["artifact_path"] = str(preferred)
+            return run_state
+
+        preferred = _preferred()
+        if preferred is not None and preferred.exists():
+            run_state["artifact_path"] = str(preferred)
         return run_state
 
     def _render_artifact_page(self) -> str:
@@ -3020,7 +3059,12 @@ class DashboardQueryLauncher:
         run_status = str(run_state.get("status") or "").strip()
         route_name = str(run_state.get("route_name") or "").strip()
         artifact_path_value = str(run_state.get("artifact_path") or "").strip()
-        artifact_path = Path(artifact_path_value) if artifact_path_value else None
+        artifact_path: Path | None = None
+        if artifact_path_value:
+            try:
+                artifact_path = Path(artifact_path_value).expanduser().resolve()
+            except (OSError, ValueError, RuntimeError):
+                artifact_path = Path(artifact_path_value).expanduser()
         if route_name == "company_similarity" and run_status in {"queued", "routing", "running", "stopping"}:
             return self._render_company_similarity_live_page(run_id, run_state=run_state)
         if artifact_path and run_status in {"queued", "routing", "running", "stopping"}:
@@ -3032,8 +3076,13 @@ class DashboardQueryLauncher:
         if artifact_path and artifact_path.exists():
             return self._render_html_file_for_run(run_id, artifact_path)
         title = html.escape(self.config.title)
+        hint = ""
+        if artifact_path_value:
+            hint = f" Recorded path (missing or unreadable): {artifact_path_value}"
         message = html.escape(
-            "This run does not have an accessible artifact yet. Return to the CLIFF session and wait for the run to complete."
+            "This run does not have an accessible artifact on disk yet. If the run just finished, refresh; "
+            "otherwise open the Output folder below and load the HTML there."
+            + hint
         )
         return f"""<!doctype html>
 <html lang="en">

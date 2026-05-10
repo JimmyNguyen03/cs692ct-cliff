@@ -20,6 +20,12 @@ except ModuleNotFoundError:
     from ..functorflow_v3.product_feedback_query_agentic import ProductFeedbackQueryRunResult, ReviewQueryPlan
 
 
+def _argv_contains_posix_path(command: list[str], posix_path: str) -> bool:
+    """True if any argv fragment matches ``posix_path`` after Path normalization (Windows-safe)."""
+    needle = Path(posix_path).as_posix()
+    return any(needle in Path(str(part)).as_posix() for part in command)
+
+
 class CLIFFTests(unittest.TestCase):
     def test_parse_args_accepts_remote_launcher_options(self) -> None:
         argv = [
@@ -221,7 +227,10 @@ class CLIFFTests(unittest.TestCase):
         self.assertIn("-m", command)
         self.assertIn("functorflow_v3.cliff_worker", command)
         self.assertIn("How easy is it to drive the Mazda Miata 3?", command)
-        self.assertIn("/tmp/cliff-run-0001", command)
+        self.assertTrue(
+            _argv_contains_posix_path(command, "/tmp/cliff-run-0001"),
+            msg=f"expected /tmp/cliff-run-0001 in argv (POSIX), got {command!r}",
+        )
         self.assertIn("--router-excluded-routes", command)
         self.assertIn("product_feedback", command)
         self.assertIn("course_demo", command)
@@ -612,7 +621,13 @@ class CLIFFTests(unittest.TestCase):
         self.assertIn("first pass", launcher.updates[0]["note"])
         self.assertEqual(launcher.updates[1]["mind_layer"], "unconscious")
         self.assertEqual(launcher.updates[1]["status"], "running")
-        self.assertTrue(str(launcher.updates[1]["artifact_path"]).endswith("basket_rocket_sec/workflow_batches/corpus_synthesis/basket_rocket_corpus_synthesis.html"))
+        artifact_posix = Path(launcher.updates[1]["artifact_path"]).as_posix()
+        self.assertTrue(
+            artifact_posix.endswith(
+                "basket_rocket_sec/workflow_batches/corpus_synthesis/basket_rocket_corpus_synthesis.html"
+            ),
+            msg=artifact_posix,
+        )
 
     def test_start_cliff_session_query_seeds_predicted_artifact_for_running_democritus(self) -> None:
         class FakeLauncher:
@@ -683,10 +698,10 @@ class CLIFFTests(unittest.TestCase):
 
         self.assertEqual(launcher.updates[0]["status"], "routing")
         self.assertEqual(launcher.updates[1]["status"], "running")
+        artifact_posix = Path(launcher.updates[1]["artifact_path"]).as_posix()
         self.assertTrue(
-            str(launcher.updates[1]["artifact_path"]).endswith(
-                "democritus/democritus_runs/democritus_gui.html"
-            )
+            artifact_posix.endswith("democritus/democritus_runs/democritus_gui.html"),
+            msg=artifact_posix,
         )
 
     def test_launch_cliff_worker_sets_unbuffered_python(self) -> None:

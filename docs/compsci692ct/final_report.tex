@@ -1,0 +1,383 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% COMPSCI 692CT Final Report — Budget-aware advisory adjustment in Democritus
+%
+% Compile: pdflatex final_report.tex (twice if references/citations updated)
+% Requires: standard TeX Live / MiKTeX (no NeurIPS style file needed).
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz-cd}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=blue!55!black,
+  urlcolor=blue!55!black,
+}
+
+\newcommand{\RR}{\mathbb{R}}
+
+\title{Budget-Aware Advisory Adjustment for FunctorFlow Democritus Batch Telemetry}
+
+\author{%
+  Truong Nguyen\\
+  COMPSCI 692CT --- Category Theory for AGI (Spring 2026)\\
+  University of Massachusetts Amherst\\
+  \texttt{truongnguyen@umass.edu}
+}
+
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large agentic pipelines such as CLIFF's Democritus route consume LLM tokens across many subprocess agents.
+A hard token budget can halt execution, but practitioners also need \emph{interpretable} guidance about how aggressively to continue extraction and synthesis as spend grows.
+This report describes an engineering contribution implemented in the FunctorFlow v3 codebase: \emph{budget-aware advisory adjustment} of Democritus batch \texttt{decision\_state}.
+After computing a baseline recommended action from corpus synthesis signals and marginal efficiency, the system compares cumulative spend to an optional cap (\texttt{CLIFF\_LLM\_TOKEN\_BUDGET}) and may \emph{nudge} the recommendation toward cheaper behaviors on an explicit ladder.
+The dashboard exposes baseline versus adjusted actions with short explanatory notes, complementing---not replacing---hard budget enforcement in the LLM usage layer.
+
+In a live batch run with a 100{,}000-token cap and 90{,}011 tokens logged, the dashboard showed baseline \texttt{narrow\_retrieval} but adjusted the displayed recommendation to \texttt{stop} with note \texttt{<=12\% budget and marginal efficiency < 0.015}.
+A regression-style configuration with a 50{,}000-token cap and 48{,}000 tokens spent moved the advisory from \texttt{continue} to \texttt{checkpoint} under the \(\le 5\%\) remaining-fraction rule; with spend equal to cap, the overlay maps to \texttt{stop} with an exhaustion note while preserving the baseline label for comparison.
+
+We frame the construction as an explicit compositional design lens (ordered actions, baseline map, budget post-map), consistent with COMPSCI 692CT's emphasis on categories, functors, limits, adjunctions, and related structures as tools for analyzing integrated agentic systems~\cite{mahadevanCourse}.
+\end{abstract}
+
+\section{Introduction}
+
+\subsection{Motivation}
+
+Modern retrieval-and-reasoning stacks combine PDF ingestion, topic expansion, causal extraction, and layered synthesis.
+Each stage issues batched LLM calls; total usage can diverge from user expectations even when each local call appears modest.
+
+Two responses exist in practice:
+\begin{enumerate}
+  \item \textbf{Enforcement:} refuse calls once spend exceeds a threshold (hard stop).
+  \item \textbf{Telemetry and policy:} summarize spend and recommend operational next steps (continue, checkpoint, narrow retrieval, stop).
+\end{enumerate}
+These address different needs: enforcement protects billing; telemetry supports human oversight.
+
+\subsection{Before and after this project}
+
+Before this work, FunctorFlow could enforce a token cap in the LLM usage layer and Democritus batch telemetry already surfaced corpus-driven recommendations, but the dashboard did not clearly separate \emph{evidence-only} policy from \emph{budget-conditioned} guidance.
+Practitioners could see spend climbing without a concise explanation of how resource pressure should change the recommended next step relative to the baseline policy.
+
+After this project, each telemetry snapshot can record both \texttt{baseline\_recommended\_action} (no budget nudge) and \texttt{recommended\_action} (possibly adjusted), plus a short \texttt{token\_budget\_adjustment\_note} when the overlay fires.
+The effect of resource constraints on the displayed advisory becomes inspectable alongside raw token totals.
+
+\subsection{Contributions and demonstrated behavior}
+
+This project augments Democritus batch telemetry so that \textbf{baseline policy output} (derived from evidence and efficiency summaries) is paired with an optional \textbf{budget-conditioned advisory overlay}:
+\begin{itemize}
+  \item Baseline \texttt{recommended\_action} is computed from corpus synthesis metrics and LLM usage aggregates as before (\texttt{compute\_batch\_decision\_state}).
+  \item If a token cap is active and spend crosses configured pressure thresholds, the overlay may shift the displayed recommendation along an explicit ordered ladder toward cheaper behaviors (\texttt{\_adjust\_recommended\_action\_for\_token\_budget}).
+  \item The HTML batch dashboard renders \textbf{baseline vs.\ adjusted} recommendations, budget notes, and token ledger fields derived from \texttt{llm\_usage.jsonl} summaries.
+\end{itemize}
+
+Section~\ref{sec:background} defines the pipeline and vocabulary.
+Section~\ref{sec:categorical} gives a single, tightened categorical framing aligned with the course roadmap (categories through Kan extensions and universal decision themes)~\cite{mahadevanCourse,mahadevanSlides,riehl2016,mahadevan2026book}.
+Section~\ref{sec:implementation} states the \emph{exact} adjustment procedure implemented in code.
+Section~\ref{sec:evaluation} reports concrete dashboard and regression numbers and includes Figure~\ref{fig:dashboard}.
+
+\section{System background and problem definition}
+\label{sec:background}
+
+\subsection{CLIFF, Democritus, and the batch pipeline}
+
+CLIFF routes natural-language queries to specialized pipelines (``routes'') implemented as FunctorFlow v3 runners.
+The Democritus route orchestrates multi-document PDF processing, batch parallelism, causal extraction, and layered synthesis artifacts under a session directory.
+A typical run ingests a user query, processes multiple PDFs, builds intermediate artifacts (topics, evidence, geometric/causal summaries where enabled), and \emph{periodically} writes batch telemetry---including an aggregate \textbf{decision state}---while subprocess agents append rows to an LLM usage ledger.
+
+The batch \textbf{decision state} is the JSON object returned by \texttt{compute\_batch\_decision\_state}: scalar diagnostics (information state, drift penalties, homotopy summaries when present) plus a \textbf{baseline recommended action} and optional token-budget fields.
+The \textbf{recommended action} (after this project: possibly budget-adjusted) is one of a small ordered set of operational labels such as \texttt{continue}, \texttt{continue\_cautiously}, \texttt{checkpoint}, \texttt{narrow\_retrieval}, and \texttt{stop}.
+
+\textbf{Corpus synthesis} refers to the higher-level HTML/JSON synthesis artifact summarizing cross-document support, partitions, and related scores; batch decision logic consumes summaries extracted from that artifact class when available.
+
+\textbf{Marginal efficiency} (when computed) summarizes recent information gain per thousand tokens between successive decision snapshots; the budget overlay consults it in specific remaining-fraction bands.
+
+\subsection{LLM usage logging and \texttt{CLIFF\_LLM\_TOKEN\_BUDGET}}
+
+The codebase records per-call token totals to \texttt{democritus/democritus\_runs/llm\_usage.jsonl} when subprocess clients integrate with shared helpers.
+Batch telemetry aggregates these rows into prompt, completion, and total token counts for dashboard tables.
+
+The environment variable \texttt{CLIFF\_LLM\_TOKEN\_BUDGET}, when set to a positive integer, defines a soft cap used for \emph{both} optional pre-call enforcement (in \texttt{llm\_usage}) and the advisory overlay inputs (cap, spent, remaining) shown in decision state.
+
+\subsection{Hard enforcement versus advisory overlay}
+
+Hard enforcement prevents overspending by refusing new calls once usage crosses configured limits.
+The overlay does not replace enforcement: it explains how the \emph{recommended} label would move toward cheaper behaviors if one were reading telemetry while the batch is still \texttt{running}.
+
+\section{Categorical framing of the design}
+\label{sec:categorical}
+
+\subsection{Course context (readings and themes)}
+
+COMPSCI 692CT treats category theory---categories, functors, natural transformations, Yoneda-type equivalences, limits, adjunctions, monads, Kan extensions---as vocabulary for analyzing today's integrated agentic systems~\cite{mahadevanCourse}.
+Riehl supplies standard definitions and examples~\cite{riehl2016}; Mahadevan's \emph{Categories for AGI} manuscript (linked from the course site) develops functorial pipelines and layered semantics as first-class analytical tools~\cite{mahadevan2026book}.
+
+We do \emph{not} claim a new theorem.
+The contribution is a small, inspectable design pattern: make morphisms between layers of behavior explicit so that constraints do not silently relabel recommendations.
+
+\subsection{Objects, morphisms, and budget-conditioned maps}
+
+\paragraph{Telemetry snapshots as objects.}
+Each snapshot aggregates heterogeneous subprocess outputs---support tiers, partition glue, token totals---into one summary object in \(\mathcal{S}\) suitable for decision logic.
+
+\paragraph{Policies into an ordered space of actions.}
+Let \(\mathcal{A}\) be the finite advisory alphabet with partial order \(\preceq\) (cheaper-or-equal toward \texttt{stop}); interpret \((\mathcal{A},\preceq)\) as a posetal category.
+Baseline decision is a map \(D : \mathcal{S} \to \mathcal{A}\) implemented by feature extraction, scoring, and threshold rules on synthesis \(+\) usage summaries.
+
+\paragraph{Budget overlay as an explicit second map.}
+Let \(b(s)\) encode remaining budget and \(\rho(s)\) auxiliary scalars such as marginal efficiency.
+Write \(\sigma : \mathcal{A} \times B \to \mathcal{A}\) for the deterministic post-map induced by \texttt{\_adjust\_recommended\_action\_for\_token\_budget}.
+The composed label shown when adjustment applies is \(\sigma(D(s), b(s), \rho(s))\); the dashboard stores both \(D(s)\) and the composed value.
+
+\subsection{Yoneda viewpoint and universal constructions (informal link)}
+
+The course's early arc stresses observability: behavior mediated by morphisms one can probe~\cite{mahadevanSlides}.
+The dashboard is deliberately an ``external probe'' layer: it renders what can be recovered from logs.
+
+Later material on Kan extensions and universal decision models motivates \emph{canonical} ways to extend or revise partial structure~\cite{mahadevanSlides}.
+Our overlay is only a finite poset update rule, but it shares the engineering motive: when constraints tighten, update through a declared rule rather than an opaque relabeling.
+
+\begin{figure}[t]
+  \centering
+  \begin{tikzcd}
+    \mathcal{S} \arrow[r, "D"] \arrow[rr, bend left=10, "\mathrm{advisory}" description] & \mathcal{A} \arrow[r, dotted, "\sigma"] & \mathcal{A}
+  \end{tikzcd}
+  \caption{Schematic composition: \(D\) is the baseline batch policy on summaries; \(\sigma\) is the budget-conditioned post-map toward cheaper morphisms in \((\mathcal{A},\preceq)\) when triggers fire.}
+  \label{fig:schematic}
+\end{figure}
+
+\subsection{Why expose both baseline and adjusted recommendations?}
+
+The baseline answers: ``what should we do based on synthesis and efficiency summaries as if budget nudges were not applied?''
+The adjusted label answers: ``what should we display given remaining cap and logged spend while the batch is active?''
+Showing both is analogous to explaining a factorization \(h = g \circ f\) by naming \(f\) and \(h\) separately: we avoid conflating evidence-driven policy with resource pressure (and we avoid the technical word ``natural,'' which in category theory means something precise).
+
+\section{Design and implementation}
+\label{sec:implementation}
+
+\subsection{Modules and integration surface}
+
+\nolinkurl{democritus_decision_metrics.py} implements \nolinkurl{compute_batch_decision_state} and \nolinkurl{_adjust_recommended_action_for_token_budget}.
+\nolinkurl{democritus_batch_agentic.py} merges summarized \nolinkurl{llm_usage} and decision state into periodic \nolinkurl{telemetry.json} and the HTML batch dashboard.
+
+\subsection{Action ladder (exact ranks)}
+
+Actions are totally ordered by approximate token cost (implementation constant \texttt{\_BUDGET\_ACTION\_ORDER}):
+\[
+\texttt{stop} \prec \texttt{narrow\_retrieval} \prec \texttt{checkpoint} \prec \texttt{continue\_cautiously} \prec \texttt{continue}.
+\]
+Ranks \(0\)--\(4\) match that list; unknown strings default to rank \(2\) (\texttt{checkpoint}).
+
+\subsection{Adjustment procedure (matches code)}
+
+Algorithm~\ref{alg:budget} restates \texttt{\_adjust\_recommended\_action\_for\_token\_budget}.
+Branches are mutually exclusive (\texttt{if / elif}); at most one fractional band applies per call.
+When a branch sets \texttt{shifts}, the implementation moves \texttt{new\_rank = max(0, base - shifts)} and reads the action at that rank.
+If the adjusted label equals the input, the helper reports no adjustment.
+
+\begin{figure}[t]
+\centering
+\fbox{%
+\begin{minipage}{0.94\linewidth}
+\small\ttfamily\raggedright
+\textbf{Input:} recommended\_action (string), status, marginal\_efficiency (float|None),\\
+\phantom{\textbf{Input:}} budget\_cap (int), budget\_remaining (int)\\[0.35em]
+\textbf{Output:} (adjusted\_action, did\_adjust, note\_string)\\[0.35em]
+if status == "complete" or budget\_cap <= 0: return (recommended\_action, False, "")\\
+spent = budget\_cap - budget\_remaining\\
+frac\_remaining = budget\_remaining / float(budget\_cap)\\
+base = rank(recommended\_action); shifts = 0; reasons = []\\[0.35em]
+if budget\_remaining <= 0 and spent > 0:\\
+\quad return ("stop", true\_if\_changed, "token budget exhausted (spent >= cap)")\\[0.35em]
+if frac\_remaining <= 0.02:\\
+\quad shifts = max(shifts, base); reasons += ["<=2\% of token budget left"]\\
+else if frac\_remaining <= 0.05:\\
+\quad shifts = max(shifts, 2); reasons += ["<=5\% of token budget left"]\\
+else if frac\_remaining <= 0.12:\\
+\quad if marginal\_efficiency is None OR marginal\_efficiency < 0.015:\\
+\quad\quad shifts = max(shifts, 1); reasons += ["<=12\% budget and marginal efficiency < 0.015"]\\
+else if frac\_remaining <= 0.25:\\
+\quad if marginal\_efficiency is not None AND marginal\_efficiency < 0.010\\
+\quad\quad AND base >= rank("continue"):\\
+\quad\quad shifts = max(shifts, 1); reasons += ["<=25\% budget and marginal efficiency < 0.010"]\\[0.35em]
+if shifts <= 0: return (recommended\_action, False, "")\\
+new\_rank = max(0, base - shifts)\\
+adjusted = action\_at\_rank(new\_rank)\\
+if adjusted == recommended\_action: return (recommended\_action, False, "")\\
+return (adjusted, True, join(reasons, "; "))
+\end{minipage}}
+\caption{Pseudocode aligned with \texttt{\_adjust\_recommended\_action\_for\_token\_budget} in \texttt{democritus\_decision\_metrics.py}.}
+\label{alg:budget}
+\end{figure}
+
+\subsection{Dashboard fields and batch completion}
+
+The batch dashboard renders LLM usage totals and decision fields including \textbf{Recommended Action}, \textbf{Baseline Action (no budget nudge)}, \textbf{Budget nudge note}, and token cap / spent / remaining / fraction.
+
+When \texttt{status == "complete"}, the helper returns the baseline unchanged so completed runs do not look ``retroactively edited'' in telemetry; spend summaries may still be shown.
+
+\begin{table}[t]
+  \caption{Fractional bands and shift magnitudes in the shipped implementation (exclusive \texttt{elif} chain). Exhaustion is handled before these branches.}
+  \label{tab:thresholds}
+  \centering
+  \small
+  \begin{tabular}{@{}p{0.42\linewidth}p{0.48\linewidth}@{}}
+    \toprule
+    Condition (checked in order) & Effect on rank \\
+    \midrule
+    \(\texttt{fraction\_remaining} \le 0.02\) & \(\texttt{shifts} = \max(\texttt{shifts}, \texttt{base})\) (largest downward move) \\
+    \(0.02 < \texttt{fraction} \le 0.05\) & \(\texttt{shifts} = \max(\texttt{shifts}, 2)\) \\
+    \(0.05 < \texttt{fraction} \le 0.12\) and (\(\rho\) is \texttt{None} or \(\rho < 0.015\)) & \(\texttt{shifts} = \max(\texttt{shifts}, 1)\) \\
+    \(0.12 < \texttt{fraction} \le 0.25\) and \(\rho \neq \texttt{None}\) and \(\rho < 0.010\) and \(\texttt{base} \ge \texttt{rank(continue)}\) & \(\texttt{shifts} = \max(\texttt{shifts}, 1)\) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Evaluation and demonstration}
+\label{sec:evaluation}
+
+\subsection{Environment and configuration}
+
+Demonstrations used Windows hosts with session directories under \texttt{C:/cliff-demo/...}, the Democritus batch dashboard served locally (e.g.\ \texttt{127.0.0.1:8765}), and \texttt{CLIFF\_LLM\_TOKEN\_BUDGET} set to match the reported cap.
+
+\subsection{Observed cases (dashboard and regression-style checks)}
+
+Table~\ref{tab:demo} collects representative numbers.
+The first row is taken from a live dashboard capture (Figure~\ref{fig:dashboard}); labels appear with spaces in the UI but correspond to \texttt{narrow\_retrieval} and \texttt{stop}.
+The second row reproduces the shipped unit test's spend pattern (50{,}000-token cap, 48{,}000 tokens logged, strong-support jump) and the resulting \(\le 5\%\) branch.
+The third row uses the repository's exhaustion test configuration (10{,}000-token cap, spend equals cap).
+
+\begin{table}[t]
+  \caption{Concrete before/after advisory labels (baseline vs.\ displayed).}
+  \label{tab:demo}
+  \centering
+  \footnotesize
+  \begin{tabular}{@{}lrrrllp{3.8cm}@{}}
+    \toprule
+    Case & Cap & Spent & Rem.\ fr. & Base & Adj. & Note (pattern) \\
+    \midrule
+    Live dashboard & 100{,}000 & 90{,}011 & 0.0999 & \texttt{narrow\_retrieval} & \texttt{stop} & \texttt{<=12\% budget and marginal efficiency < 0.015} \\
+    Unit-style \(\le 5\%\) band & 50{,}000 & 48{,}000 & 0.040 & \texttt{continue} & \texttt{checkpoint} & \texttt{<=5\% of token budget left} \\
+    Exhausted cap & 10{,}000 & 10{,}000 & 0.000 & \texttt{continue} & \texttt{stop} & \texttt{token budget exhausted (spent >= cap)} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{dashboard_democritus_batch.png}
+  \caption{Democritus Batch Dashboard (cropped): LLM usage totals and decision state showing baseline \texttt{narrow\_retrieval} vs.\ adjusted \texttt{stop} under the \(\le 12\%\)-band rule with low marginal efficiency.}
+  \label{fig:dashboard}
+\end{figure}
+
+\subsection{Demonstration video and session-card caveat}
+
+A screen recording demonstrates CLIFF session submission, live dashboard refreshes, and states where baseline and adjusted actions diverge.
+
+The CLIFF session card may show an LLM budget line that does not match batch \texttt{llm\_usage.jsonl} totals depending on aggregation paths; Table~\ref{tab:demo} uses batch ledger totals as primary evidence.
+
+\section{Discussion}
+
+\subsection{Why baseline and adjusted recommendations matter}
+
+Separating baseline from adjusted labels makes two morphisms explicit: evidence-driven policy and resource-conditioned display policy.
+That separation supports debugging (``did synthesis really say continue, or did spend force a cheaper label?'') and supports course-style analyses of constraints as additional structure on the same observables.
+
+\subsection{Limitations and telemetry completeness}
+
+The ordered ladder approximates token expense; pricing, caching, and retrieval overhead differ by deployment.
+
+Session-level summaries may omit subprocess usage unless logging paths align; treat \texttt{llm\_usage.jsonl} as the authoritative spend ledger for quantitative claims.
+
+\subsection{Responsible deployment}
+
+Advisory text is not a safety guarantee; organizational limits and hard caps remain essential.
+
+\section{Conclusion and future work}
+
+We implemented budget-aware advisory adjustment for Democritus batch telemetry, preserving baseline labels while optionally moving the displayed recommendation along a declared ladder, and we documented concrete dashboard and test-backed behaviors.
+
+Future work includes finer marginal-efficiency models, stronger alignment between session UI totals and batch ledgers across all agents, and user studies on decision quality when baseline and adjusted actions diverge.
+
+\section*{Acknowledgments}
+
+Course materials and lecture roadmap from COMPSCI 692CT informed the framing~\cite{mahadevanCourse,mahadevanSlides}.
+
+\newpage
+\appendix
+\section{Artifact paths for reproducibility}
+
+Typical FunctorFlow Democritus batch outputs under a session directory include:
+\begin{itemize}
+  \item \texttt{democritus/democritus\_runs/telemetry.json} --- periodic telemetry snapshots including \texttt{llm\_usage} and \texttt{decision\_state}.
+  \item \texttt{democritus/democritus\_runs/llm\_usage.jsonl} --- append-only usage ledger when subprocess clients log rows.
+  \item \texttt{democritus/democritus\_runs/dashboard.html} --- HTML dashboard rendering usage and decision tables.
+  \item \texttt{democritus/democritus\_runs/corpus\_synthesis/democritus\_corpus\_synthesis.html} --- corpus-level synthesis artifact when enabled.
+\end{itemize}
+
+\section{Code pointers, repository, and integration notes}
+
+\subsection{Primary code pointers}
+
+\begin{itemize}
+  \item \texttt{CLIFF\_CatAgi/functorflow\_v3/democritus\_decision\_metrics.py} --- baseline batch decision state and budget overlay.
+  \item \texttt{CLIFF\_CatAgi/functorflow\_v3/democritus\_batch\_agentic.py} --- telemetry aggregation and dashboard rendering hooks.
+  \item \texttt{CLIFF\_CatAgi/functorflow\_v3/llm\_usage.py} --- token accounting helpers used by enforcement and summarization.
+  \item \texttt{CLIFF\_CatAgi/functorflow\_v3/dashboard\_query\_launcher.py} --- session UI and artifact recovery for completed runs.
+  \item \texttt{CLIFF\_CatAgi/tests/test\_democritus\_decision\_metrics.py} --- regression tests for budget nudging and exhaustion.
+\end{itemize}
+
+\subsection{Repository URL and revision}
+
+The course page lists the CLIFF FunctorFlow reference implementation at \url{https://github.com/sridharmahadevan/CLIFF_CatAgi}~\cite{mahadevanCourse}.
+This report's paths refer to the \texttt{CLIFF\_CatAgi/} tree in the submission workspace (FunctorFlow v3), aligned with that upstream repository layout.
+Record the exact revision you evaluated with \texttt{git rev-parse HEAD} from your clone (or the fork you submit) at hand-in time.
+
+\subsection{Additional integration notes (non-core)}
+
+During end-to-end Windows demos we also addressed environment issues incidental to telemetry reproducibility---for example short per-document run directory names to mitigate path-length limits, ASCII-safe progress messages where console encodings mishandled Unicode, ensuring \texttt{tqdm} was installed in the active virtual environment, normalizing empty edge tensors for geometric transformers on edgeless graphs, always emitting \texttt{scores.csv} when LCM JSON inputs are absent, and recovering stale artifact paths in the launcher.
+These items are orthogonal to the budget-overlay semantics; they are listed here only because they affected stable dashboard captures.
+
+\begin{thebibliography}{9}
+
+\bibitem{mahadevanCourse}
+S.~Mahadevan.
+\newblock COMPSCI 692CT --- Category Theory for AGI (Spring 2026).
+\newblock Course website with syllabus and lecture slide links.
+\newblock \url{https://people.cs.umass.edu/~mahadeva/categorical-agi.html}
+
+\bibitem{mahadevanSlides}
+S.~Mahadevan.
+\newblock Lecture slides (Categories \& Functors; Limits \& Colimits; Natural Transformations \& Yoneda; Simplicial sets and geometric transformers; Adjunctions and Kan extensions).
+\newblock Linked from the Spring 2026 course page.
+\newblock \url{https://people.cs.umass.edu/~mahadeva/categorical-agi.html}
+
+\bibitem{riehl2016}
+E.~Riehl.
+\newblock \emph{Category Theory in Context}.
+\newblock Dover, 2016.
+
+\bibitem{mahadevan2026book}
+S.~Mahadevan.
+\newblock \emph{Categories for AGI}.
+\newblock 2026.
+\newblock Referenced from the course website resources list.
+
+\end{thebibliography}
+
+\end{document}

@@ -818,7 +818,9 @@ class QueryRouterAgenticTests(unittest.TestCase):
         self.assertEqual(launcher.updates[1]["status"], "running")
         self.assertEqual(launcher.updates[-1]["status"], "complete")
         self.assertEqual(launcher.updates[-1]["route_name"], "product_feedback")
-        self.assertTrue(str(launcher.updates[-1]["outdir"]).startswith("/tmp/ff2-router-run-0001"))
+        run_folder = Path(launcher.updates[-1]["outdir"]).name
+        self.assertIn("run-0001", run_folder)
+        self.assertIn("how_comfortable_are_lovesac_sofas", run_folder)
         self.assertEqual(opened_paths[0].name, "product_feedback_dashboard.html")
 
     def test_router_dispatches_to_product_feedback_runner(self) -> None:

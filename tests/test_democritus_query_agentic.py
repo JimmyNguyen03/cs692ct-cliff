@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +30,7 @@ try:
         QueryPlan,
         SECFilingRetrievalBackend,
         ScholarlyRetrievalBackend,
+        _direct_document_path_candidates,
         _match_score,
         _derive_retrieval_query,
         infer_requested_result_count,
@@ -944,6 +946,10 @@ class DemocritusQueryAgenticTests(unittest.TestCase):
 
         self.assertEqual(candidates, ("Users/sridharmahadevan/Desktop/WaPo_EmperorPenguin.pdf",))
 
+    @unittest.skipIf(
+        sys.platform.startswith("win"),
+        "PDF path heuristics use POSIX-style tokens; Windows absolute paths use drive letters.",
+    )
     def test_query_interpretation_recovers_macos_path_without_leading_slash(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             real_pdf = Path(tmpdir) / "WaPo_EmperorPenguin.pdf"

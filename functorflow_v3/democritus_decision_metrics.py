@@ -6,6 +6,8 @@ import math
 import re
 from typing import Mapping
 
+from .llm_usage import llm_token_budget_from_env
+
 
 def _safe_int(value: object) -> int:
     try:
@@ -42,6 +44,83 @@ def _normalize_topic(value: object) -> str:
 
 def _action_label(value: str) -> str:
     return value.replace("_", " ").strip() or "continue"
+
+
+# Least to most token-expensive (approximate); used only to nudge actions under budget pressure.
+_BUDGET_ACTION_RANK: dict[str, int] = {
+    "stop": 0,
+    "narrow_retrieval": 1,
+    "checkpoint": 2,
+    "continue_cautiously": 3,
+    "continue": 4,
+}
+_BUDGET_ACTION_ORDER: tuple[str, ...] = (
+    "stop",
+    "narrow_retrieval",
+    "checkpoint",
+    "continue_cautiously",
+    "continue",
+)
+
+
+def _budget_rank(action: str) -> int:
+    return _BUDGET_ACTION_RANK.get(str(action or "").strip(), 2)
+
+
+def _budget_action_at_rank(rank: int) -> str:
+    rank = max(0, min(len(_BUDGET_ACTION_ORDER) - 1, rank))
+    return _BUDGET_ACTION_ORDER[rank]
+
+
+def _adjust_recommended_action_for_token_budget(
+    *,
+    recommended_action: str,
+    status: str,
+    marginal_efficiency: float | None,
+    budget_cap: int,
+    budget_remaining: int,
+) -> tuple[str, bool, str]:
+    """If ``CLIFF_LLM_TOKEN_BUDGET`` is set, bias ``recommended_action`` toward cheaper actions when spend is high.
+
+    This is advisory telemetry for Democritus batch dashboards; hard enforcement still lives in ``llm_usage``.
+    """
+    if status == "complete":
+        return recommended_action, False, ""
+    if budget_cap <= 0:
+        return recommended_action, False, ""
+
+    spent = budget_cap - budget_remaining
+    frac_remaining = budget_remaining / float(budget_cap) if budget_cap else 0.0
+    base = _budget_rank(recommended_action)
+    shifts = 0
+    reasons: list[str] = []
+
+    if budget_remaining <= 0 and spent > 0:
+        return "stop", recommended_action != "stop", "token budget exhausted (spent >= cap)"
+
+    if frac_remaining <= 0.02:
+        shifts = max(shifts, base)
+        reasons.append("<=2% of token budget left")
+    elif frac_remaining <= 0.05:
+        shifts = max(shifts, 2)
+        reasons.append("<=5% of token budget left")
+    elif frac_remaining <= 0.12:
+        if marginal_efficiency is None or marginal_efficiency < 0.015:
+            shifts = max(shifts, 1)
+            reasons.append("<=12% budget and marginal efficiency < 0.015")
+    elif frac_remaining <= 0.25:
+        if marginal_efficiency is not None and marginal_efficiency < 0.010 and base >= _budget_rank("continue"):
+            shifts = max(shifts, 1)
+            reasons.append("<=25% budget and marginal efficiency < 0.010")
+
+    if shifts <= 0:
+        return recommended_action, False, ""
+
+    new_rank = max(0, base - shifts)
+    adjusted = _budget_action_at_rank(new_rank)
+    if adjusted == recommended_action:
+        return recommended_action, False, ""
+    return adjusted, True, "; ".join(reasons)
 
 
 def compute_checkpoint_decision_state(
@@ -122,6 +201,7 @@ def compute_batch_decision_state(
     total_documents: int,
     status: str,
     previous_state: Mapping[str, object] | None = None,
+    token_budget_tokens: int | None = None,
 ) -> dict[str, object]:
     synthesis = dict(corpus_synthesis or {})
     usage = dict(llm_usage or {})
@@ -266,6 +346,25 @@ def compute_batch_decision_state(
     else:
         recommended_action = "continue_cautiously"
 
+    budget_cap = token_budget_tokens if token_budget_tokens is not None else llm_token_budget_from_env()
+    budget_cap = int(budget_cap) if budget_cap is not None and budget_cap > 0 else 0
+    budget_remaining: int | None = None
+    budget_fraction_remaining: float | None = None
+    baseline_action = recommended_action
+    budget_note = ""
+    budget_adjusted = False
+
+    if budget_cap > 0:
+        budget_remaining = max(0, budget_cap - total_tokens)
+        budget_fraction_remaining = round(budget_remaining / float(budget_cap), 6)
+        recommended_action, budget_adjusted, budget_note = _adjust_recommended_action_for_token_budget(
+            recommended_action=recommended_action,
+            status=status,
+            marginal_efficiency=marginal_efficiency,
+            budget_cap=budget_cap,
+            budget_remaining=budget_remaining,
+        )
+
     return {
         "information_state": round(information_state, 4),
         "marginal_efficiency": None if marginal_efficiency is None else round(marginal_efficiency, 4),
@@ -281,6 +380,14 @@ def compute_batch_decision_state(
         "question_token_share": round(question_token_share, 4),
         "recommended_action": recommended_action,
         "recommended_action_label": _action_label(recommended_action),
+        "baseline_recommended_action": baseline_action,
+        "baseline_recommended_action_label": _action_label(baseline_action),
+        "token_budget_tokens": budget_cap if budget_cap > 0 else None,
+        "token_budget_spent": total_tokens if budget_cap > 0 else None,
+        "token_budget_remaining": budget_remaining,
+        "token_budget_fraction_remaining": budget_fraction_remaining,
+        "token_budget_adjusted_action": budget_adjusted,
+        "token_budget_adjustment_note": budget_note,
         "strong_support_count": strong_support_count,
         "provisional_support_count": provisional_support_count,
         "diagnostic_support_count": diagnostic_support_count,
